@@ -1,5 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 import postgres from "npm:postgres@4.1.1";
+import { stripeClient } from "../_shared/clients.ts";
+import { cancelSubscriptionsBeforeAccountDeletion, SubscriptionCancelError } from "../_shared/cancel-subscriptions.ts";
 
 type MemberRow = {
   user_id: string | null;
@@ -49,15 +51,6 @@ Deno.serve(async (request) => {
     const result = await deleteOwnedData(sql, user.id, user.email || "");
     if (result.blocked.length) return json({ error: blockedMessage(result.blocked) }, 409);
 
-    // TODO: If the user has a Stripe subscription, leave it running.
-    // Do not cancel it here and do not call Stripe from this function.
-    // Smitty can cancel the leftover subscription in the Stripe dashboard.
-    if (result.stripeSubscriptionIds.length) {
-      console.warn(
-        `TODO: leaving Stripe subscription(s) active after account deletion for ${user.id}: ${result.stripeSubscriptionIds.join(", ")}`,
-      );
-    }
-
     const { error: deleteError } = await admin.auth.admin.deleteUser(user.id);
     if (deleteError) {
       console.error(deleteError);
@@ -66,6 +59,12 @@ Deno.serve(async (request) => {
 
     return json({ deleted: true });
   } catch (error) {
+    if (error instanceof SubscriptionCancelError || (error as { name?: string } | null)?.name === "SubscriptionCancelError") {
+      return json(
+        { error: "Could not cancel the Stripe subscription, so the account was not deleted. Try again." },
+        500,
+      );
+    }
     console.error(error);
     return json({ error: "Could not delete the account. Try again." }, 500);
   } finally {
@@ -119,6 +118,26 @@ async function deleteOwnedData(sql: ReturnType<typeof postgres>, userId: string,
       where league_id in (select id from public.leagues where owner_id = ${userId}::uuid)
         and coalesce(btrim(stripe_subscription_id), '') <> ''
     `;
+    const stripeSubscriptionIds = [
+      ...new Set(subscriptions.map((row) => row.stripe_subscription_id.trim()).filter(Boolean)),
+    ];
+
+    // Cancel billing before any rows are removed. A Stripe failure throws and
+    // rolls this transaction back, so the account and leagues stay in place.
+    if (stripeSubscriptionIds.length) {
+      if (!Deno.env.get("STRIPE_SECRET_KEY")) {
+        console.error("Stripe is not configured; account deletion stopped before removing any data.");
+        throw new SubscriptionCancelError();
+      }
+      try {
+        await cancelSubscriptionsBeforeAccountDeletion(stripeClient(), stripeSubscriptionIds);
+      } catch (error) {
+        if (!(error instanceof SubscriptionCancelError)) {
+          console.error("Stripe subscription cancel failed", error instanceof Error ? error.message : "unknown");
+        }
+        throw new SubscriptionCancelError();
+      }
+    }
 
     if (owned.length) {
       await tx`delete from public.leagues where owner_id = ${userId}::uuid`;
@@ -151,7 +170,7 @@ async function deleteOwnedData(sql: ReturnType<typeof postgres>, userId: string,
 
     return {
       blocked,
-      stripeSubscriptionIds: subscriptions.map((row) => row.stripe_subscription_id),
+      stripeSubscriptionIds,
     };
   });
 }

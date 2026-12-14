@@ -1448,6 +1448,8 @@ function bindEvents() {
     event.preventDefault();
     await runSubmitConfirmation(els.regularForm, () => {
       const game = readRegularGameForm(new FormData(els.regularForm));
+      if (rejectDuplicatePlayers(game.teams.flatMap((team) => team.players))) return false;
+      if (rejectUndecidedGame(game)) return false;
       rememberPlayers(game.teams.flatMap((team) => team.players));
       state.regularGames.unshift(game);
       saveState();
@@ -1463,6 +1465,8 @@ function bindEvents() {
     event.preventDefault();
     await runSubmitConfirmation(els.bigGameForm, () => {
       const game = readBigGameForm(new FormData(els.bigGameForm));
+      if (rejectDuplicatePlayers(game.teams.flatMap((team) => team.players))) return false;
+      if (rejectUndecidedGame(game)) return false;
       rememberPlayers(game.teams.flatMap((team) => team.players));
       state.bigGames.unshift(game);
       saveState();
@@ -1545,6 +1549,11 @@ function bindEvents() {
     const teams = parseTeams(form.get("teams"));
     if (teams.length < 2) {
       alert("Add at least two teams.");
+      return;
+    }
+    const selectedPlayers = teams.flatMap((team) => team.players);
+    if (!selectedPlayersAreUnique(selectedPlayers)) {
+      alert("Each player can only be selected once in the tournament.");
       return;
     }
 
@@ -3118,6 +3127,43 @@ function leagueScoringNoteLabels() {
   ].filter(Boolean);
 }
 
+function decideWinnerIndex({ teamAScore, teamBScore, selfSinkTeam = null, sinkAutoWin = false, teamASinks = 0, teamBSinks = 0 } = {}) {
+  if (selfSinkTeam === 0) return 1;
+  if (selfSinkTeam === 1) return 0;
+  if (sinkAutoWin) {
+    const teamAHasSink = Number(teamASinks) > 0;
+    const teamBHasSink = Number(teamBSinks) > 0;
+    if (teamAHasSink !== teamBHasSink) return teamAHasSink ? 0 : 1;
+  }
+  const scoreA = Number(teamAScore);
+  const scoreB = Number(teamBScore);
+  const safeA = Number.isFinite(scoreA) ? scoreA : 0;
+  const safeB = Number.isFinite(scoreB) ? scoreB : 0;
+  if (safeA === safeB) return null;
+  return safeA > safeB ? 0 : 1;
+}
+
+function gameHasWinner(game) {
+  return game?.winnerIndex === 0 || game?.winnerIndex === 1;
+}
+
+function selectedPlayersAreUnique(names) {
+  const keys = names.map((name) => profileKey(name)).filter(Boolean);
+  return new Set(keys).size === keys.length;
+}
+
+function rejectUndecidedGame(game) {
+  if (gameHasWinner(game)) return false;
+  alert("This game is tied. One team has to win before it can be saved.");
+  return true;
+}
+
+function rejectDuplicatePlayers(names) {
+  if (selectedPlayersAreUnique(names)) return false;
+  alert("Each player can only be selected once in a game.");
+  return true;
+}
+
 function readRegularGameForm(form) {
   const selfSinkTeam = form.get("selfSinkTeam") === "" ? null : Number(form.get("selfSinkTeam"));
   const selfSinkPlayer = form.get("selfSinkPlayer") === "" ? null : Number(form.get("selfSinkPlayer"));
@@ -3145,7 +3191,7 @@ function readRegularGameForm(form) {
     stats: sumStats(players.slice(2, 4).map((player) => player.stats)),
   };
 
-  const winnerIndex = selfSinkTeam === null ? (teamA.score >= teamB.score ? 0 : 1) : selfSinkTeam === 0 ? 1 : 0;
+  const winnerIndex = decideWinnerIndex({ teamAScore: teamA.score, teamBScore: teamB.score, selfSinkTeam });
 
   return {
     id: crypto.randomUUID(),
@@ -3186,7 +3232,7 @@ function readBigGameForm(form) {
     stats: sumStats(players.slice(2, 4).map((player) => player.stats)),
   };
 
-  const winnerIndex = selfSinkTeam === null ? (teamA.score >= teamB.score ? 0 : 1) : selfSinkTeam === 0 ? 1 : 0;
+  const winnerIndex = decideWinnerIndex({ teamAScore: teamA.score, teamBScore: teamB.score, selfSinkTeam });
 
   return {
     id: crypto.randomUUID(),
@@ -3226,7 +3272,7 @@ function readGameForm(form, source, tournamentId = "") {
     source,
     tournamentId,
     teams: [teamA, teamB],
-    winnerIndex: teamA.score >= teamB.score ? 0 : 1,
+    winnerIndex: decideWinnerIndex({ teamAScore: teamA.score, teamBScore: teamB.score }),
   };
 }
 
@@ -3249,7 +3295,7 @@ function readTournamentGameForm(form, match, tournamentId, leagueMode = false) {
 
   const teamA = buildGameTeam(teamAPlayers, Number(form.get("teamAScore")) || 0);
   const teamB = buildGameTeam(teamBPlayers, Number(form.get("teamBScore")) || 0);
-  const winnerIndex = selfSinkTeam === null ? (teamA.score >= teamB.score ? 0 : 1) : selfSinkTeam === 0 ? 1 : 0;
+  const winnerIndex = decideWinnerIndex({ teamAScore: teamA.score, teamBScore: teamB.score, selfSinkTeam });
 
   return {
     id: crypto.randomUUID(),
@@ -3519,7 +3565,7 @@ function matchLoggedGames(match = {}) {
 function matchSeriesWins(match = {}) {
   return matchLoggedGames(match).reduce(
     (wins, game) => {
-      wins[game.winnerIndex || 0] += 1;
+      if (game.winnerIndex === 0 || game.winnerIndex === 1) wins[game.winnerIndex] += 1;
       return wins;
     },
     [0, 0],
@@ -5582,8 +5628,33 @@ async function syncMyLeagueProfile() {
   await loadLeagueData();
 }
 
+function rpcFunctionMissing(error) {
+  const code = String(error?.code || "");
+  const message = String(error?.message || "");
+  return code === "PGRST202" || code === "42883" || /could not find the function/i.test(message) || /schema cache/i.test(message);
+}
+
 async function migrateCloudPlayerName(oldName, newName) {
   if (!authClient || !currentUser || profileKey(oldName) === profileKey(newName)) return;
+  const cleanOld = cleanText(oldName);
+  const cleanNew = cleanText(newName);
+  const { error } = await authClient.rpc("rename_my_league_player_name", {
+    old_name: cleanOld,
+    new_name: cleanNew,
+  });
+  if (!error) {
+    await loadLeagueData();
+    return;
+  }
+  if (!rpcFunctionMissing(error)) {
+    console.error(error);
+    alert(error.message || "Could not move your old league games to your new name.");
+    return;
+  }
+  await migrateCloudPlayerNameFromClientCache(cleanOld, cleanNew);
+}
+
+async function migrateCloudPlayerNameFromClientCache(oldName, newName) {
   const myLeagueIds = myActiveLeagueMemberships().map((member) => member.league_id);
   if (!myLeagueIds.length) return;
 
@@ -5749,6 +5820,8 @@ async function logCloudLeagueGame(form) {
   const beforeAchievementRanks = leagueAchievementRanks(beforeStats);
   const beforeLeaders = leagueRankingLeaders(computeLeagueStats(leagueDisplayStatGames()));
   const game = readLeagueGameForm(form);
+  if (rejectDuplicatePlayers(game.teams.flatMap((team) => team.players))) return false;
+  if (rejectUndecidedGame(game)) return false;
   const existingGame = editingLeagueGameId ? leagueGames().find((item) => item.id === editingLeagueGameId) : null;
   const payload = {
     league_id: activeLeagueId,
@@ -5882,6 +5955,7 @@ async function logLeagueTournamentMatch(tournamentId, matchId, form) {
   game.leagueId = activeLeagueId;
   game.leagueTournamentId = tournament.id;
   applyLeagueGameRules(game);
+  if (rejectUndecidedGame(game)) return false;
   const seriesComplete = addTournamentGameToMatch(tournament, match, game);
   if (seriesComplete) {
     advanceWinner(tournament, match);
@@ -5988,7 +6062,7 @@ function readLeagueGameForm(form) {
 
   const teamA = buildGameTeam(players.slice(0, 2), Number(form.get("teamAScore")) || 0);
   const teamB = buildGameTeam(players.slice(2, 4), Number(form.get("teamBScore")) || 0);
-  const winnerIndex = selfSinkTeam === null ? (teamA.score >= teamB.score ? 0 : 1) : selfSinkTeam === 0 ? 1 : 0;
+  const winnerIndex = decideWinnerIndex({ teamAScore: teamA.score, teamBScore: teamB.score, selfSinkTeam });
   return applyLeagueGameRules({
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
@@ -6010,9 +6084,14 @@ function applyLeagueGameRules(game) {
     });
     team.stats = sumStats(Object.values(team.playerStats || {}));
   });
-  if (!rules.sinkAutoWin || game.selfSinkTeam !== null) return game;
-  const sinkTeams = game.teams.map((team) => (team.stats.sinks || 0) > 0);
-  if (sinkTeams[0] !== sinkTeams[1]) game.winnerIndex = sinkTeams[0] ? 0 : 1;
+  game.winnerIndex = decideWinnerIndex({
+    teamAScore: game.teams[0]?.score,
+    teamBScore: game.teams[1]?.score,
+    selfSinkTeam: game.selfSinkTeam,
+    sinkAutoWin: Boolean(rules.sinkAutoWin),
+    teamASinks: game.teams[0]?.stats?.sinks || 0,
+    teamBSinks: game.teams[1]?.stats?.sinks || 0,
+  });
   return game;
 }
 
@@ -6511,6 +6590,7 @@ function logTournamentMatch(tournamentId, matchId, form) {
   if (!match || match.winner) return;
 
   const game = readTournamentGameForm(form, match, tournament.id);
+  if (rejectUndecidedGame(game)) return false;
   const seriesComplete = addTournamentGameToMatch(tournament, match, game);
   if (seriesComplete) {
     advanceWinner(tournament, match);
